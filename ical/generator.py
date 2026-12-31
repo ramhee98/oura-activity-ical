@@ -11,6 +11,10 @@ import re
 # totals and recomputed on every run.
 MONTHLY_SUMMARY_UID_PREFIX = "oura-activity-summary-"
 
+# Same for the yearly summary events. Must not start with the monthly prefix,
+# or the monthly refresh would drop them.
+YEARLY_SUMMARY_UID_PREFIX = "oura-activity-yearly-summary-"
+
 # Kinds of Oura objects turned into events, stored in X-OURA-KIND so later runs
 # can recognise (and summarise or prune) their own events straight from the
 # calendar file, which is the only persistence layer.
@@ -538,9 +542,18 @@ def _is_monthly_summary(component) -> bool:
     uid = component.get('uid')
     return uid is not None and str(uid).startswith(MONTHLY_SUMMARY_UID_PREFIX)
 
+def _is_yearly_summary(component) -> bool:
+    """True if a calendar component is an auto-generated yearly summary event."""
+    if component.name != "VEVENT":
+        return False
+    if component.get('x-oura-yearly-summary') is not None:
+        return True
+    uid = component.get('uid')
+    return uid is not None and str(uid).startswith(YEARLY_SUMMARY_UID_PREFIX)
+
 def _event_kind(component) -> Optional[str]:
     """The X-OURA-KIND of one of our activity events, or None for anything else."""
-    if component.name != "VEVENT" or _is_monthly_summary(component):
+    if component.name != "VEVENT" or _is_monthly_summary(component) or _is_yearly_summary(component):
         return None
     kind = component.get('x-oura-kind')
     return str(kind) if kind is not None else None
@@ -575,9 +588,42 @@ def _int_prop(component, key) -> Optional[int]:
     except ValueError:
         return None
 
-def _build_monthly_summary_event(year: int, month: int, totals: Dict) -> Event:
-    """Create an all-day summary event on the last day of (year, month)."""
-    last_day = date(year, month, monthrange(year, month)[1])
+def _collect_totals(calendar: Calendar, period_of, custom_activity_names: dict = None) -> Dict:
+    """
+    Sum up the X-OURA-* metrics of all activity events in the calendar, grouped
+    by period_of(day), e.g. the event's (year, month) or year.
+    """
+    periods: Dict = {}
+    for component in calendar.walk('VEVENT'):
+        kind = _event_kind(component)
+        if kind is None:
+            continue
+        day = _event_day(component)
+        if day is None:
+            continue
+        totals = periods.setdefault(period_of(day), {
+            "workouts": Counter(), "workout_seconds": 0, "distance": 0,
+            "calories": 0, "steps": [], "sessions": Counter(),
+        })
+        if kind == KIND_WORKOUT:
+            # Label from the raw activity type with the current config, so
+            # renaming an activity also renames it in past summaries.
+            activity = component.get('x-oura-activity')
+            totals["workouts"][format_activity_label(activity, custom_activity_names)] += 1
+            totals["workout_seconds"] += _int_prop(component, 'x-oura-duration') or 0
+            totals["distance"] += _int_prop(component, 'x-oura-distance') or 0
+            totals["calories"] += _int_prop(component, 'x-oura-calories') or 0
+        elif kind == KIND_SESSION:
+            session_type = component.get('x-oura-type')
+            totals["sessions"][format_session_label(session_type, custom_activity_names)] += 1
+        elif kind == KIND_DAILY_ACTIVITY:
+            steps = _int_prop(component, 'x-oura-steps')
+            if steps is not None:
+                totals["steps"].append(steps)
+    return periods
+
+def _build_summary_event(uid: str, last_day: date, title: str, marker: str, totals: Dict) -> Event:
+    """Create an all-day summary event on the last day of a period."""
     workouts: Counter = totals["workouts"]
     sessions: Counter = totals["sessions"]
     steps: List[int] = totals["steps"]
@@ -607,7 +653,7 @@ def _build_monthly_summary_event(year: int, month: int, totals: Dict) -> Event:
         lines.extend(by_count(sessions))
 
     event = Event()
-    event.add('uid', f"{MONTHLY_SUMMARY_UID_PREFIX}{year:04d}-{month:02d}")
+    event.add('uid', uid)
     event.add('dtstart', last_day)  # date value -> all-day event
     event.add('dtend', last_day + timedelta(days=1))
     now_utc = datetime.now(timezone.utc)
@@ -615,10 +661,49 @@ def _build_monthly_summary_event(year: int, month: int, totals: Dict) -> Event:
     event.add('created', now_utc)
     event.add('last-modified', now_utc)
     event.add('transp', 'TRANSPARENT')  # informational; don't mark as busy
-    event.add('x-oura-monthly-summary', '1')
-    event.add('summary', f"📊 Activity Summary, {last_day.strftime('%B %Y')}")
+    event.add(marker, '1')
+    event.add('summary', title)
     event.add('description', "\n".join(lines))
     return event
+
+def _refresh_summaries(calendar: Calendar, is_summary, events: List[Event], name: str, unit: str,
+                       enabled: bool) -> Calendar:
+    """
+    Replace the summaries matched by is_summary with the given fresh events.
+
+    Previously generated summaries are always dropped (so none linger after the
+    feature is disabled) and re-added when enabled. A summary whose content is
+    unchanged is preserved so calendar clients don't see spurious updates.
+    """
+    existing_summaries = {
+        str(c.get('uid')): c for c in calendar.walk('VEVENT') if is_summary(c)
+    }
+    calendar.subcomponents = [c for c in calendar.subcomponents if not is_summary(c)]
+    if not enabled:
+        if existing_summaries:
+            print(f"{name} summaries disabled; removed {len(existing_summaries)} existing summary event(s).")
+        return calendar
+
+    created = 0
+    preserved = 0
+    for event in events:
+        prev = existing_summaries.get(str(event.get('uid')))
+        if prev is not None and _same_content(prev, event):
+            calendar.add_component(prev)
+            preserved += 1
+            continue
+        # Preserve the original CREATED time when refreshing a summary.
+        if prev is not None and prev.get('created') is not None:
+            event.pop('created', None)
+            event.add('created', prev.get('created').dt)
+        calendar.add_component(event)
+        created += 1
+
+    print(
+        f"{name} summaries: {len(events)} {unit}(s) "
+        f"({created} created/updated, {preserved} unchanged)."
+    )
+    return calendar
 
 def add_monthly_summaries(calendar: Calendar, custom_activity_names: dict = None, enabled: bool = True) -> Calendar:
     """
@@ -628,68 +713,33 @@ def add_monthly_summaries(calendar: Calendar, custom_activity_names: dict = None
 
     The summaries are computed from the X-OURA-* metrics of all activity events
     in the calendar, so months outside the fetch window keep accurate totals.
-    Previously generated summaries are always dropped (so none linger after the
-    feature is disabled) and re-added when enabled. A summary whose content is
-    unchanged is preserved so calendar clients don't see spurious updates.
     """
-    months: Dict[Tuple[int, int], Dict] = {}
-    for component in calendar.walk('VEVENT'):
-        kind = _event_kind(component)
-        if kind is None:
-            continue
-        day = _event_day(component)
-        if day is None:
-            continue
-        totals = months.setdefault((day.year, day.month), {
-            "workouts": Counter(), "workout_seconds": 0, "distance": 0,
-            "calories": 0, "steps": [], "sessions": Counter(),
-        })
-        if kind == KIND_WORKOUT:
-            # Label from the raw activity type with the current config, so
-            # renaming an activity also renames it in past summaries.
-            activity = component.get('x-oura-activity')
-            totals["workouts"][format_activity_label(activity, custom_activity_names)] += 1
-            totals["workout_seconds"] += _int_prop(component, 'x-oura-duration') or 0
-            totals["distance"] += _int_prop(component, 'x-oura-distance') or 0
-            totals["calories"] += _int_prop(component, 'x-oura-calories') or 0
-        elif kind == KIND_SESSION:
-            session_type = component.get('x-oura-type')
-            totals["sessions"][format_session_label(session_type, custom_activity_names)] += 1
-        elif kind == KIND_DAILY_ACTIVITY:
-            steps = _int_prop(component, 'x-oura-steps')
-            if steps is not None:
-                totals["steps"].append(steps)
-
-    existing_summaries = {
-        str(c.get('uid')): c for c in calendar.walk('VEVENT') if _is_monthly_summary(c)
-    }
-    calendar.subcomponents = [c for c in calendar.subcomponents if not _is_monthly_summary(c)]
-    if not enabled:
-        if existing_summaries:
-            print(f"Monthly summaries disabled; removed {len(existing_summaries)} existing summary event(s).")
-        return calendar
-
-    created = 0
-    preserved = 0
+    months = _collect_totals(calendar, lambda day: (day.year, day.month), custom_activity_names)
+    events = []
     for (year, month), totals in sorted(months.items()):
-        event = _build_monthly_summary_event(year, month, totals)
-        prev = existing_summaries.get(str(event.get('uid')))
-        if prev is not None and _same_content(prev, event):
-            calendar.add_component(prev)
-            preserved += 1
-            continue
-        # Preserve the original CREATED time when refreshing a month's summary.
-        if prev is not None and prev.get('created') is not None:
-            event.pop('created', None)
-            event.add('created', prev.get('created').dt)
-        calendar.add_component(event)
-        created += 1
+        last_day = date(year, month, monthrange(year, month)[1])
+        events.append(_build_summary_event(
+            f"{MONTHLY_SUMMARY_UID_PREFIX}{year:04d}-{month:02d}", last_day,
+            f"📊 Activity Summary, {last_day.strftime('%B %Y')}", 'x-oura-monthly-summary', totals,
+        ))
+    return _refresh_summaries(calendar, _is_monthly_summary, events, "Monthly", "month", enabled)
 
-    print(
-        f"Monthly summaries: {len(months)} month(s) "
-        f"({created} created/updated, {preserved} unchanged)."
-    )
-    return calendar
+def add_yearly_summaries(calendar: Calendar, custom_activity_names: dict = None, enabled: bool = True) -> Calendar:
+    """
+    Insert/refresh an all-day summary event on December 31 of each year that
+    contains activity events, with the same totals as the monthly summaries.
+    Computed from the activity events themselves, so it does not depend on the
+    monthly summaries being enabled.
+    """
+    years = _collect_totals(calendar, lambda day: day.year, custom_activity_names)
+    events = [
+        _build_summary_event(
+            f"{YEARLY_SUMMARY_UID_PREFIX}{year:04d}", date(year, 12, 31),
+            f"🏆 Yearly Activity Summary, {year}", 'x-oura-yearly-summary', totals,
+        )
+        for year, totals in sorted(years.items())
+    ]
+    return _refresh_summaries(calendar, _is_yearly_summary, events, "Yearly", "year", enabled)
 
 def prune_deleted_events(
     calendar: Calendar,
@@ -707,7 +757,7 @@ def prune_deleted_events(
     fetched) whose day falls within [window_start, window_end] are considered.
     Events outside the window are left untouched because the fetch carries no
     information about them, foreign events without X-OURA-KIND are never
-    touched, and monthly summaries are regenerated separately.
+    touched, and monthly and yearly summaries are regenerated separately.
     """
     kept = []
     removed = 0
@@ -738,12 +788,13 @@ def prune_deleted_events(
 def describe_events(calendar: Calendar, window_start: date, window_end: date) -> List[str]:
     """
     One line per activity event whose day is in [window_start, window_end],
-    plus the summaries of the months that window touches, sorted by start.
+    plus the summaries of the months and years that window touches, sorted by start.
     Used by --dry-run to show what the calendar would contain.
     """
     rows = []
     for component in calendar.walk('VEVENT'):
-        if _event_kind(component) is None and not _is_monthly_summary(component):
+        if _event_kind(component) is None and not _is_monthly_summary(component) \
+                and not _is_yearly_summary(component):
             continue
         day = _event_day(component)
         if day is None:
@@ -751,6 +802,8 @@ def describe_events(calendar: Calendar, window_start: date, window_end: date) ->
         if _is_monthly_summary(component):
             in_window = (window_start.year, window_start.month) <= (day.year, day.month) \
                 <= (window_end.year, window_end.month)
+        elif _is_yearly_summary(component):
+            in_window = window_start.year <= day.year <= window_end.year
         else:
             in_window = window_start <= day <= window_end
         if not in_window:

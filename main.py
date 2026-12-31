@@ -18,6 +18,10 @@ try:
 except ImportError:
     MONTHLY_SUMMARY = True
 try:
+    from config import YEARLY_SUMMARY
+except ImportError:
+    YEARLY_SUMMARY = True
+try:
     from config import CUSTOM_ACTIVITY_NAMES
 except ImportError:
     CUSTOM_ACTIVITY_NAMES = {}
@@ -30,6 +34,7 @@ from ical.generator import (
     save_calendar,
     load_existing_calendar,
     add_monthly_summaries,
+    add_yearly_summaries,
     prune_deleted_events,
     describe_events,
     format_activity_label,
@@ -156,6 +161,9 @@ def main():
 
     print("Refreshing monthly activity summaries...")
     calendar = add_monthly_summaries(calendar, CUSTOM_ACTIVITY_NAMES, enabled=MONTHLY_SUMMARY)
+
+    print("Refreshing yearly activity summaries...")
+    calendar = add_yearly_summaries(calendar, CUSTOM_ACTIVITY_NAMES, enabled=YEARLY_SUMMARY)
 
     if args.dry_run:
         print(f"\nDry run: not writing {ICAL_OUTPUT_PATH}. Events from {window_start} to {window_end}:\n")

@@ -22,6 +22,7 @@ Generate an activity calendar from your Oura Ring workouts, sessions and daily a
 - Optional sessions (🧘 Meditation, 🌬️ Breathing, 🛀 Relaxation, ...) as timed events with mood and average heart rate / HRV, toggleable via `INCLUDE_SESSIONS`
 - Optional daily activity as an all-day event per day with activity score, steps, active calories, total calories and walking-equivalent distance, toggleable via `INCLUDE_DAILY_ACTIVITY`
 - Monthly summaries: adds an all-day "Activity Summary" event on the last day of each month with workout counts per activity type, total workout time, distance, calories and average daily steps. Recomputed on every run and toggleable via `MONTHLY_SUMMARY`
+- Yearly summaries: adds an all-day "Yearly Activity Summary" event on December 31 of each year with the same totals for the whole year, toggleable via `YEARLY_SUMMARY`
 - Skips workouts shorter than a configurable duration (`MIN_DURATION_MINUTES`)
 - Keeps the calendar in sync with the app: workouts, sessions and days deleted in Oura are removed from the calendar within the fetched `DAYS_BACK` window (disable with `--no-prune`)
 - `--dry-run` mode to preview the resulting events without writing the file
@@ -88,6 +89,9 @@ INCLUDE_DAILY_ACTIVITY = True
 # Add an all-day "Activity Summary" event on the last day of each month
 MONTHLY_SUMMARY = True
 
+# Add an all-day "Yearly Activity Summary" event on December 31 of each year
+YEARLY_SUMMARY = True
+
 # Override the name and icon of activity types (workouts and sessions)
 # Find your activity types by running: python3 main.py --discover
 CUSTOM_ACTIVITY_NAMES = {
@@ -111,7 +115,7 @@ This will:
 2. Load any existing calendar data from your `activity.ics` file
 3. Add new events and refresh any events whose data changed (matched by unique ID)
 4. Remove events deleted in Oura within the fetched window
-5. Refresh the monthly summary events
+5. Refresh the monthly and yearly summary events
 6. Save the updated calendar to `activity.ics`
 
 **Note**: The script automatically preserves your existing activity data, so you can run it regularly to update your calendar with new entries without losing historical data. To re-process older entries, run once with a larger `DAYS_BACK`. If any Oura API request fails, the run is aborted and the calendar file is left untouched.
@@ -143,6 +147,12 @@ Sessions: 5
 
 Summaries are derived from your real activity events, so they are recomputed on every run and never counted as activity themselves. Average daily steps are taken from the daily activity events, so they require `INCLUDE_DAILY_ACTIVITY = True`. Activity names follow your current `CUSTOM_ACTIVITY_NAMES`, also for past months. Unchanged summaries are left untouched to avoid spurious updates in calendar clients. Set `MONTHLY_SUMMARY = False` to remove them.
 
+### Yearly summaries
+
+Each sync also adds (and keeps up to date) an **all-day summary event on December 31 of each year** that contains activity, titled e.g. `🏆 Yearly Activity Summary, 2026`. It lists the same totals as the monthly summaries, for the whole year, and follows the same rules. It is computed from the activity events themselves, so it also works with `MONTHLY_SUMMARY = False`. Set `YEARLY_SUMMARY = False` to remove the yearly events.
+
+**Note**: Totals only cover activity already in your calendar file. To fill in a full year, run once with a larger `DAYS_BACK` (e.g. `365`).
+
 ### Discover activity types
 
 ```bash
@@ -166,7 +176,7 @@ Keep only the entries you want to change. Increase `DAYS_BACK` in `config.py` if
 
 ### Pruning deleted events
 
-By default, each run removes calendar events whose workout, session or daily activity no longer exists in Oura, for example a workout you deleted in the app. Workouts that no longer meet `MIN_DURATION_MINUTES` are removed the same way. Pruning is scoped to the fetched window: only events whose day falls within the last `DAYS_BACK` days are eligible, so older events are never touched (the fetch carries no information about them). Only data types that were actually fetched are pruned, so disabling `INCLUDE_SESSIONS` or `INCLUDE_DAILY_ACTIVITY` keeps the events already in the calendar. Monthly summary events are regenerated separately and are never pruned.
+By default, each run removes calendar events whose workout, session or daily activity no longer exists in Oura, for example a workout you deleted in the app. Workouts that no longer meet `MIN_DURATION_MINUTES` are removed the same way. Pruning is scoped to the fetched window: only events whose day falls within the last `DAYS_BACK` days are eligible, so older events are never touched (the fetch carries no information about them). Only data types that were actually fetched are pruned, so disabling `INCLUDE_SESSIONS` or `INCLUDE_DAILY_ACTIVITY` keeps the events already in the calendar. Monthly and yearly summary events are regenerated separately and are never pruned.
 
 To keep stale events instead, run with `--no-prune`:
 
@@ -189,6 +199,7 @@ Dry run: not writing ./activity.ics. Events from 2026-06-23 to 2026-06-30:
   2026-06-28 all-day  👟 Activity 86, 12,345 steps
   2026-06-28 21:00    🧘 Meditation 0:12
   2026-06-30 all-day  📊 Activity Summary, June 2026
+  2026-12-31 all-day  🏆 Yearly Activity Summary, 2026
 ```
 
 ## Example Calendar Output
